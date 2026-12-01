@@ -92,6 +92,17 @@ enum DetailView {
             + "core\(cpus == 1 ? "" : "s") · \(Format.percent(sample.normalizedCPUPercent)) of host"
     }
 
+    /// The cpu and mem sparklines, scaled to capacity (every core; the memory limit) rather than
+    /// to the series' own peak, so a steady 2 cores out of 24 does not draw as a full bar. Memory
+    /// falls back to its own peak when the container has no limit.
+    static func overviewSparklines(cpu: [Double], memory: [Double], latest: ResourceSample?,
+                                   width: Int) -> (cpu: String, memory: String) {
+        let cpuMaximum = latest.map { Double(max(1, $0.cpuCount)) * 100 }
+        let memoryMaximum = latest.flatMap { $0.memoryLimit > 0 ? Double($0.memoryLimit) : nil }
+        return (Sparkline.render(values: cpu, width: width, maximum: cpuMaximum),
+                Sparkline.render(values: memory, width: width, maximum: memoryMaximum))
+    }
+
     static func containerLines(_ container: Container, details: ContainerDetails?, sample: ResourceSample?) -> [Line] {
         var lines: [Line] = [
             ("id", container.shortID, nil),
@@ -154,17 +165,12 @@ enum DetailView {
         // Mini CPU/MEM sparklines when there is room.
         if container.state.isActive, let series = context.snapshot.metrics.series[container.id], area.height >= 8 {
             let width = max(1, area.width - 5)
-            // Scale to capacity (every core; the memory limit), not to the series' own peak, so
-            // a steady 2 cores out of 24 does not draw as a full bar.
-            let latest = context.snapshot.metrics.latest[container.id]
-            let cpuMaximum = latest.map { Double(max(1, $0.cpuCount)) * 100 }
-            let memoryMaximum = latest.flatMap { $0.memoryLimit > 0 ? Double($0.memoryLimit) : nil }
+            let lines = overviewSparklines(cpu: series.cpu.elements, memory: series.memory.elements,
+                                           latest: context.snapshot.metrics.latest[container.id], width: width)
             buffer.write("cpu ", x: area.x, y: area.y, style: theme.style(.muted))
-            buffer.write(Sparkline.render(values: series.cpu.elements, width: width, maximum: cpuMaximum),
-                         x: area.x + 4, y: area.y, style: theme.style(.cpu))
+            buffer.write(lines.cpu, x: area.x + 4, y: area.y, style: theme.style(.cpu))
             buffer.write("mem ", x: area.x, y: area.y + 1, style: theme.style(.muted))
-            buffer.write(Sparkline.render(values: series.memory.elements, width: width, maximum: memoryMaximum),
-                         x: area.x + 4, y: area.y + 1, style: theme.style(.memory))
+            buffer.write(lines.memory, x: area.x + 4, y: area.y + 1, style: theme.style(.memory))
             area = area.inset(top: 3)
             if context.snapshot.metrics.latest[container.id]?.gpuPercent != nil, area.height >= 6 {
                 buffer.write("gpu ", x: area.x, y: area.y - 1, style: theme.style(.muted))

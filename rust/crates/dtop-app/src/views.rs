@@ -1607,6 +1607,25 @@ pub fn container_lines(
     lines
 }
 
+/// The detail pane's cpu and mem sparklines, scaled to capacity (every core; the memory limit)
+/// rather than to the series' own peak, so a steady 2 cores out of 24 does not draw as a full
+/// bar. Memory falls back to its own peak when the container has no limit.
+pub fn overview_sparklines(
+    cpu: &[f64],
+    memory: &[f64],
+    latest: Option<&ResourceSample>,
+    width: usize,
+) -> (String, String) {
+    let cpu_maximum = latest.map(|s| s.cpu_count.max(1) as f64 * 100.0);
+    let memory_maximum = latest
+        .filter(|s| s.memory_limit > 0)
+        .map(|s| s.memory_limit as f64);
+    (
+        widgets::sparkline(cpu, width, cpu_maximum),
+        widgets::sparkline(memory, width, memory_maximum),
+    )
+}
+
 fn draw_overview(
     buffer: &mut ScreenBuffer,
     rect: Rect,
@@ -1624,23 +1643,17 @@ fn draw_overview(
         .filter(|_| container.state.is_active() && area.height >= 8)
     {
         let width = (area.width - 5).max(1) as usize;
-        // Scale to capacity (every core; the memory limit), not to the series' own peak, so
-        // a steady 2 cores out of 24 does not draw as a full bar.
-        let latest = context.snapshot.metrics.latest.get(&container.id);
-        let cpu_maximum = latest.map(|s| s.cpu_count.max(1) as f64 * 100.0);
-        let memory_maximum = latest
-            .filter(|s| s.memory_limit > 0)
-            .map(|s| s.memory_limit as f64);
-        buffer.write("cpu ", area.x, area.y, theme.style(Role::Muted));
-        buffer.write(
-            &widgets::sparkline(&series.cpu.elements(), width, cpu_maximum),
-            area.x + 4,
-            area.y,
-            theme.style(Role::Cpu),
+        let (cpu_line, memory_line) = overview_sparklines(
+            &series.cpu.elements(),
+            &series.memory.elements(),
+            context.snapshot.metrics.latest.get(&container.id),
+            width,
         );
+        buffer.write("cpu ", area.x, area.y, theme.style(Role::Muted));
+        buffer.write(&cpu_line, area.x + 4, area.y, theme.style(Role::Cpu));
         buffer.write("mem ", area.x, area.y + 1, theme.style(Role::Muted));
         buffer.write(
-            &widgets::sparkline(&series.memory.elements(), width, memory_maximum),
+            &memory_line,
             area.x + 4,
             area.y + 1,
             theme.style(Role::Memory),

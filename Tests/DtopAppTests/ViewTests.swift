@@ -59,6 +59,18 @@ struct AppViewTests {
         #expect(DetailView.cpuSummary(single) == "50.0% · 0.50 of 1 core · 50.0% of host")
     }
 
+    @Test("detail sparklines scale to capacity, not their own peak")
+    func overviewSparklines() {
+        let limited = ResourceSample(cpuPercent: 191, cpuCount: 24, memoryUsage: 512 << 20, memoryLimit: 1 << 30)
+        // 191% of 2400% is a low bar, and half the memory limit a half bar; peak scaling drew both full.
+        let lines = DetailView.overviewSparklines(cpu: [191, 191], memory: [Double(512 << 20), Double(512 << 20)],
+                                                  latest: limited, width: 2)
+        #expect(lines.cpu == "▂▂")
+        #expect(lines.memory == "▅▅")
+        let unlimited = ResourceSample(cpuPercent: 191, cpuCount: 24, memoryUsage: 2, memoryLimit: 0)
+        #expect(DetailView.overviewSparklines(cpu: [0, 0], memory: [1, 2], latest: unlimited, width: 2).memory == "▅█")
+    }
+
     @Test("header shows docker version, host facts, counts and the clock")
     func header() {
         let line = render().buffer.text(row: 0)
