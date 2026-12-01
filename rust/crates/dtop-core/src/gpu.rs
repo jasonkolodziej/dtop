@@ -1267,35 +1267,68 @@ pub fn kfd_pci_address(properties: &HashMap<String, u64>) -> Option<String> {
 /// With several ROCm processes on one GPU that remainder cannot be split honestly: each keeps its
 /// `cu_occupancy` reading, and one without it is marked unmeasured (unknown, not idle).
 fn attribute_rocm(
-    processes: &mut [GpuProcessUsage],
+    processes: &mut Vec<GpuProcessUsage>,
     rocm: &HashMap<(i64, String), Option<f64>>,
     cards: &[(GpuDevice, String)],
     complete: bool,
 ) {
+    // One entry per ROCm process and GPU: a process with several DRM clients has several
+    // entries, and would otherwise count as several ROCm processes. Its clients' measured
+    // utilization is summed; memory takes the largest reading (KFD's covers the whole process).
+    let mut merged: Vec<GpuProcessUsage> = Vec::with_capacity(processes.len());
+    for process in processes.drain(..) {
+        let key = (process.pid, process.device_id.clone());
+        let existing = rocm
+            .contains_key(&key)
+            .then(|| {
+                merged
+                    .iter_mut()
+                    .find(|p| p.pid == process.pid && p.device_id == process.device_id)
+            })
+            .flatten();
+        match existing {
+            Some(existing) => {
+                existing.utilization = match (existing.utilization, process.utilization) {
+                    (Some(a), Some(b)) => Some(a + b),
+                    (a, b) => a.or(b),
+                };
+                existing.memory_bytes = existing.memory_bytes.max(process.memory_bytes);
+            }
+            None => merged.push(process),
+        }
+    }
+    *processes = merged;
+
     for (device, pdev) in cards.iter().filter(|(d, _)| d.vendor == GpuVendor::Amd) {
         let device_id = format!("drm:{pdev}");
-        let occupancy = |p: &GpuProcessUsage| rocm.get(&(p.pid, p.device_id.clone())).copied();
-        let rocm_count = processes
-            .iter()
-            .filter(|p| p.device_id == device_id && occupancy(p).is_some())
-            .count();
+        let is_rocm = |p: &GpuProcessUsage| rocm.contains_key(&(p.pid, p.device_id.clone()));
+        let on_device = processes.iter().filter(|p| p.device_id == device_id);
+        let rocm_count = on_device.clone().filter(|p| is_rocm(p)).count();
         if rocm_count == 0 {
             continue;
         }
-        let measured: f64 = processes
-            .iter()
-            .filter(|p| p.device_id == device_id && occupancy(p).is_none())
-            .filter_map(|p| p.utilization)
+        // Every other client must have a reading: a DRM client on its first poll has none yet,
+        // and treating it as 0 would hand its work to the ROCm process.
+        let others: Option<f64> = on_device
+            .filter(|p| !is_rocm(p))
+            .map(|p| p.utilization)
             .sum();
-        let remainder = match (device.utilization, complete, rocm_count) {
-            (Some(busy), true, 1) => Some((busy - measured).clamp(0.0, 100.0)),
+        let remainder = match (device.utilization, others, complete, rocm_count) {
+            (Some(busy), Some(others), true, 1) => Some((busy - others).clamp(0.0, 100.0)),
             _ => None,
         };
         for process in processes.iter_mut().filter(|p| p.device_id == device_id) {
-            let Some(cu_occupancy) = occupancy(process) else {
+            let Some(&cu_occupancy) = rocm.get(&(process.pid, process.device_id.clone())) else {
                 continue;
             };
-            process.utilization = remainder.or(cu_occupancy);
+            // The remainder already includes this process's own DRM-measured work. Without it,
+            // occupancy is a lower bound next to measured DRM work, so the larger wins; with no
+            // occupancy the process's compute is unknown.
+            process.utilization = match (remainder, cu_occupancy) {
+                (Some(remainder), _) => Some(remainder),
+                (None, Some(occupancy)) => Some(occupancy.max(process.utilization.unwrap_or(0.0))),
+                (None, None) => None,
+            };
             process.unmeasured = process.utilization.is_none();
         }
     }
@@ -2053,6 +2086,129 @@ mod tests {
             (usage[&learner].0.unwrap() - 89.0).abs() < 1e-9,
             "{usage:?}"
         );
+    }
+
+    /// Runs two polls one second apart, with `second` replacing files before the second one.
+    fn two_polls(
+        files: BTreeMap<String, String>,
+        links: BTreeMap<String, String>,
+        second: &[(&str, String)],
+        second_links: &[(&str, &str)],
+    ) -> GpuSample {
+        let collector = SystemGpuCollector::new(
+            Platform::Linux,
+            None,
+            Arc::new(FakeFs(files.clone(), links.clone())),
+            Arc::new(NoRunner),
+            "/proc",
+            "/sys/class/drm",
+        );
+        collector.sample(0.0);
+        let mut files = files;
+        let mut links = links;
+        for (path, text) in second {
+            files.insert(path.to_string(), text.clone());
+        }
+        for (path, target) in second_links {
+            links.insert(path.to_string(), target.to_string());
+        }
+        let collector = SystemGpuCollector {
+            file_system: Arc::new(FakeFs(files, links)),
+            ..collector
+        };
+        collector.sample(1.0)
+    }
+
+    fn amdgpu_fdinfo(client: u32, ns: u64) -> String {
+        format!("drm-driver: amdgpu\ndrm-client-id: {client}\ndrm-pdev: 0000:03:00.0\ndrm-engine-gfx: {ns} ns\n")
+    }
+
+    /// A ROCm process with two DRM clients is still one process: it gets the remainder once.
+    #[test]
+    fn a_rocm_process_with_several_drm_clients_counts_once() {
+        let id = "3".repeat(64);
+        let mut files = amd_kfd_files(&id);
+        files.remove("/sys/class/kfd/kfd/proc/77/stats_53418/cu_occupancy");
+        files.insert("/proc/77/fdinfo/9".into(), amdgpu_fdinfo(5, 0));
+        files.insert("/proc/77/fdinfo/10".into(), amdgpu_fdinfo(6, 0));
+        let links: BTreeMap<String, String> = [
+            (
+                "/proc/77/fd/9".to_string(),
+                "/dev/dri/renderD129".to_string(),
+            ),
+            (
+                "/proc/77/fd/10".to_string(),
+                "/dev/dri/renderD129".to_string(),
+            ),
+        ]
+        .into();
+        let sample = two_polls(
+            files,
+            links,
+            &[
+                ("/proc/77/fdinfo/9", amdgpu_fdinfo(5, 10_000_000)),
+                ("/proc/77/fdinfo/10", amdgpu_fdinfo(6, 10_000_000)),
+            ],
+            &[],
+        );
+        assert_eq!(sample.processes.len(), 1, "{:?}", sample.processes);
+        let usage = sample.usage_by_container();
+        assert!((usage[&id].0.unwrap() - 40.0).abs() < 1e-9, "{usage:?}");
+    }
+
+    /// A DRM client on its first poll has no reading yet: its work must not be handed to the
+    /// ROCm process, which stays unknown (no cu_occupancy) until every client is measured.
+    #[test]
+    fn a_new_drm_client_blocks_the_remainder_until_it_is_measured() {
+        let id = "4".repeat(64);
+        let mut files = amd_kfd_files(&id);
+        files.remove("/sys/class/kfd/kfd/proc/77/stats_53418/cu_occupancy");
+        let sample = two_polls(
+            files,
+            BTreeMap::new(),
+            &[("/proc/88/fdinfo/4", amdgpu_fdinfo(9, 500_000_000))],
+            &[("/proc/88/fd/4", "/dev/dri/renderD129")],
+        );
+        let learner = sample.processes.iter().find(|p| p.pid == 77).unwrap();
+        assert_eq!(learner.utilization, None);
+        assert!(learner.unmeasured);
+        assert_eq!(sample.usage_by_container()[&id].0, None);
+    }
+
+    /// Without a remainder, measured DRM work is kept when cu_occupancy reads lower.
+    #[test]
+    fn occupancy_does_not_hide_measured_drm_work() {
+        let first = "5".repeat(64);
+        let second = "6".repeat(64);
+        let mut files = amd_kfd_files(&first);
+        files.insert(
+            "/sys/class/kfd/kfd/proc/77/stats_53418/cu_occupancy".into(),
+            "0\n".into(),
+        );
+        files.insert(
+            "/sys/class/kfd/kfd/proc/78/vram_53418".into(),
+            "1048576\n".into(),
+        );
+        files.insert(
+            "/sys/class/kfd/kfd/proc/78/stats_53418/cu_occupancy".into(),
+            "38\n".into(),
+        );
+        files.insert("/proc/78/cgroup".into(), format!("0::/docker/{second}\n"));
+        files.insert("/proc/77/fdinfo/9".into(), amdgpu_fdinfo(5, 0));
+        let links: BTreeMap<String, String> = [(
+            "/proc/77/fd/9".to_string(),
+            "/dev/dri/renderD129".to_string(),
+        )]
+        .into();
+        let sample = two_polls(
+            files,
+            links,
+            &[("/proc/77/fdinfo/9", amdgpu_fdinfo(5, 600_000_000))],
+            &[],
+        );
+        let usage = sample.usage_by_container();
+        assert!((usage[&first].0.unwrap() - 60.0).abs() < 1e-9, "{usage:?}");
+        assert!((usage[&second].0.unwrap() - 50.0).abs() < 1e-9, "{usage:?}");
     }
 
     /// Two ROCm processes on one GPU: the remainder cannot be split, so one with cu_occupancy
