@@ -241,6 +241,9 @@ final class OpenSSLConnection: DockerConnection, TLSSessionInfo, @unchecked Send
                 _ = library.ctxSetDefaultVerifyPaths(context)
             }
         } else {
+            // Verification is on by default; it is skipped only when the user explicitly opts
+            // out the way the Docker CLI does (`--tls` without `--tlsverify`, or a context with
+            // SkipTLSVerify), and the host is then labelled "TLS, unverified" in the UI.
             library.ctxSetVerify(context, OpenSSLLibrary.verifyNone, nil)
         }
         if let certificate = configuration.certificateFile, let key = configuration.keyFile {

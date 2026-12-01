@@ -47,7 +47,14 @@ impl ThemeLoader {
         if looks_like_path {
             candidates.push(name_or_path.to_string());
         }
-        if let Some(directory) = &self.themes_directory {
+        // Only a bare file name is looked up in the themes directory, so a name such as
+        // `../../etc/x` cannot resolve to a file outside it. Paths are honoured only as the
+        // explicit path the user typed, above.
+        let directory = self
+            .themes_directory
+            .as_ref()
+            .filter(|_| is_plain_file_name(name_or_path));
+        if let Some(directory) = directory {
             let file = if name_or_path.ends_with(".theme") {
                 name_or_path.to_string()
             } else {
@@ -77,6 +84,12 @@ impl ThemeLoader {
             built_ins.join(", ")
         )))
     }
+}
+
+/// True for a single path component: no separators, not `.` or `..`, no NUL.
+fn is_plain_file_name(name: &str) -> bool {
+    let stem = name.strip_suffix(".theme").unwrap_or(name);
+    !stem.is_empty() && stem != "." && stem != ".." && !name.contains(['/', '\\', '\0'])
 }
 
 pub fn base_name(path: &str, platform: Platform) -> String {
@@ -180,6 +193,11 @@ impl ThemeStore {
                 "could not save theme '{name}': {e} — check permissions on {config_directory}"
             ))
         };
+        if !is_plain_file_name(name) {
+            return Err(ConfigurationError(format!(
+                "cannot save theme '{name}': a theme name cannot contain '/', '\\' or be '.' or '..'"
+            )));
+        }
         let mut theme_file = None;
         if unmodified_built_in {
             fs.create_directory(config_directory).map_err(failed)?;
@@ -252,6 +270,42 @@ pub fn setting_value(text: &str, key: &str, value: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    use dtop_core::platform::Platform;
+
+    #[test]
+    fn theme_names_do_not_escape_the_themes_directory() {
+        let loader = ThemeLoader {
+            themes_directory: Some("/home/u/.config/dtop/themes".into()),
+            platform: Platform::Linux,
+        };
+        let asked = RefCell::new(Vec::<String>::new());
+        let read = |p: &str| {
+            asked.borrow_mut().push(p.to_string());
+            None
+        };
+        for name in ["../../../etc/passwd", "..", "a/../b.theme", "..\\x"] {
+            let _ = loader.load(name, &read);
+        }
+        assert!(
+            asked
+                .borrow()
+                .iter()
+                .all(|p| !p.starts_with("/home/u/.config/dtop/themes")),
+            "{:?}",
+            asked.borrow()
+        );
+        let _ = loader.load("solar", &read);
+        assert_eq!(
+            asked.borrow().last().map(String::as_str),
+            Some("/home/u/.config/dtop/themes/solar.theme")
+        );
+        assert!(is_plain_file_name("solar.theme"));
+        assert!(!is_plain_file_name(
+            "..theme".strip_suffix("theme").unwrap()
+        ));
+        assert!(!is_plain_file_name("../x"));
+    }
+
     use super::*;
     use std::cell::RefCell;
     use std::collections::BTreeMap;

@@ -217,6 +217,11 @@ impl ExporterUrl {
         let invalid = || {
             format!("'{text}' is not an exporter URL — use http://HOST:PORT/metrics (or https://)")
         };
+        // Spaces and control characters would let a configured URL inject extra request
+        // lines or headers; a real exporter URL never needs them.
+        if text.bytes().any(|b| !b.is_ascii_graphic()) {
+            return Err(invalid());
+        }
         let (tls, rest) = if let Some(rest) = text.strip_prefix("http://") {
             (false, rest)
         } else if let Some(rest) = text.strip_prefix("https://") {
@@ -237,9 +242,17 @@ impl ExporterUrl {
                 None => (authority, None),
             }
         };
-        if host.is_empty() || host.contains('@') {
+        // Only a host name or IP literal: no user info, no stray delimiters that could make
+        // the connection go somewhere other than what the URL appears to name.
+        let host_ok = !host.is_empty()
+            && host.bytes().all(|b| {
+                b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_' | b':' | b'%')
+            });
+        if !host_ok {
             return Err(invalid());
         }
+        // Fragments are never sent; drop one rather than putting it on the request line.
+        let path = path.split('#').next().unwrap_or(path);
         let port = match port {
             Some(p) => p.parse::<u16>().map_err(|_| invalid())?,
             None if tls => 443,
@@ -344,6 +357,23 @@ impl GpuCollecting for ExporterGpuCollector {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn exporter_urls_reject_injection_and_user_info() {
+        for bad in [
+            "http://host/metrics HTTP/1.1\r\nX: y",
+            "http://host/me trics",
+            "http://user@host/metrics",
+            "http://ho st:9400/metrics",
+            "http://host\r\n:9400/",
+            "http://host#frag",
+        ] {
+            assert!(ExporterUrl::parse(bad).is_err(), "{bad:?}");
+        }
+        let url = ExporterUrl::parse("http://host:9400/metrics#x").unwrap();
+        assert_eq!(url.path, "/metrics");
+        assert!(ExporterUrl::parse("http://[fe80::1%25eth0]:9400/metrics").is_ok());
+    }
     use super::*;
 
     #[test]

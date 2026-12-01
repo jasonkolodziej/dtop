@@ -247,6 +247,19 @@ struct ThemeLoaderTests {
         }
     }
 
+    @Test("names never escape the themes directory")
+    func traversal() {
+        let loader = ThemeLoader(themesDirectory: "/cfg/themes", platform: .linux)
+        var asked: [String] = []
+        for name in ["../../../etc/passwd", "..", "a/../b.theme", "..\\x"] {
+            _ = try? loader.load(name) { path in asked.append(path); return nil }
+        }
+        #expect(asked.allSatisfy { !$0.hasPrefix("/cfg/themes") })
+        #expect(ThemeLoader.isPlainFileName("ocean.theme"))
+        #expect(!ThemeLoader.isPlainFileName(".."))
+        #expect(!ThemeLoader.isPlainFileName("a/b"))
+    }
+
     @Test("lists built-ins followed by custom theme files")
     func available() {
         let loader = ThemeLoader(themesDirectory: "/cfg/themes", platform: .linux)

@@ -123,15 +123,53 @@ impl Request {
         if !self.body.is_empty() || matches!(self.method, Method::Post | Method::Put) {
             headers.set("Content-Length", &self.body.len().to_string());
         }
-        let mut head = format!("{} {} HTTP/1.1\r\n", self.method.as_str(), self.target);
+        let mut head = format!(
+            "{} {} HTTP/1.1\r\n",
+            self.method.as_str(),
+            sanitize_target(&self.target)
+        );
         for (name, value) in &headers.entries {
-            head.push_str(&format!("{name}: {value}\r\n"));
+            // Headers that could split the request (CR, LF, NUL, or a name that is not an
+            // RFC 9110 token) are dropped rather than written to the wire.
+            if is_header_name(name) && is_header_value(value) {
+                head.push_str(&format!("{name}: {value}\r\n"));
+            }
         }
         head.push_str("\r\n");
         let mut bytes = head.into_bytes();
         bytes.extend_from_slice(&self.body);
         bytes
     }
+}
+
+/// An RFC 9110 field name: a non-empty token.
+fn is_header_name(name: &str) -> bool {
+    !name.is_empty()
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b))
+}
+
+/// A field value without the bytes that would end the line or the head (CR, LF, NUL).
+fn is_header_value(value: &str) -> bool {
+    !value.bytes().any(|b| matches!(b, b'\r' | b'\n' | 0))
+}
+
+/// Percent-encodes spaces, control characters and non-ASCII bytes in a request target so it
+/// cannot break out of the request line; already-valid targets are returned unchanged.
+fn sanitize_target(target: &str) -> std::borrow::Cow<'_, str> {
+    if target.bytes().all(|b| b.is_ascii_graphic()) {
+        return std::borrow::Cow::Borrowed(target);
+    }
+    let mut out = String::with_capacity(target.len());
+    for byte in target.bytes() {
+        if byte.is_ascii_graphic() {
+            out.push(byte as char);
+        } else {
+            out.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    std::borrow::Cow::Owned(out)
 }
 
 /// RFC 3986 percent-encoding that leaves only unreserved characters untouched.
@@ -531,6 +569,23 @@ impl Drop for CloseOnDrop {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn serialization_cannot_be_split_by_headers_or_target() {
+        let mut request = Request::new(Method::Get, "/a b\r\nX-Evil: 1");
+        request.headers.set("X-Ok", "fine");
+        request.headers.set("X-Bad", "v\r\nX-Injected: 1");
+        request.headers.set("Bad Name", "v");
+        let text = String::from_utf8(request.serialized("h")).unwrap();
+        assert!(
+            text.starts_with("GET /a%20b%0D%0AX-Evil:%201 HTTP/1.1\r\n"),
+            "{text}"
+        );
+        assert!(text.contains("X-Ok: fine\r\n"));
+        assert!(!text.contains("X-Injected"));
+        assert!(!text.contains("Bad Name"));
+        assert_eq!(text.matches("\r\n\r\n").count(), 1);
+    }
     use super::*;
 
     fn feed_split(response: &[u8], split: usize) -> (Vec<u8>, ResponseHead) {
