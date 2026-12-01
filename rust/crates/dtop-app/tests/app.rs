@@ -1271,3 +1271,47 @@ fn ctrl_modifier_keys_refresh() {
         vec![AppCommand::Refresh { inventory: true }]
     );
 }
+
+#[test]
+fn detail_cpu_reconciles_per_core_percent_with_cores_and_host_share() {
+    let busy = ResourceSample {
+        cpu_percent: 191.0,
+        cpu_count: 24,
+        ..Default::default()
+    };
+    assert_eq!(
+        views::cpu_summary(&busy),
+        "191.0% · 1.91 of 24 cores · 8.0% of host"
+    );
+    let single = ResourceSample {
+        cpu_percent: 50.0,
+        cpu_count: 1,
+        ..Default::default()
+    };
+    assert_eq!(
+        views::cpu_summary(&single),
+        "50.0% · 0.50 of 1 core · 50.0% of host"
+    );
+}
+
+#[test]
+fn detail_sparklines_scale_to_capacity_not_their_own_peak() {
+    let limited = ResourceSample {
+        cpu_percent: 191.0,
+        cpu_count: 24,
+        memory_usage: 512 << 20,
+        memory_limit: 1 << 30,
+        ..Default::default()
+    };
+    // 191% of 2400% is a low bar, and half the memory limit a half bar; peak scaling drew both full.
+    let (cpu, memory) =
+        views::overview_sparklines(&[191.0, 191.0], &[(512 << 20) as f64; 2], Some(&limited), 2);
+    assert_eq!(cpu, "▂▂");
+    assert_eq!(memory, "▅▅");
+    let unlimited = ResourceSample {
+        memory_limit: 0,
+        ..limited
+    };
+    let (_, memory) = views::overview_sparklines(&[0.0, 0.0], &[1.0, 2.0], Some(&unlimited), 2);
+    assert_eq!(memory, "▅█");
+}

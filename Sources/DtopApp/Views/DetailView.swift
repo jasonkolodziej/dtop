@@ -83,6 +83,26 @@ enum DetailView {
         return hits
     }
 
+    /// `191.0% · 1.91 of 24 cores · 8.0% of host`: the per-core figure the table shows (as
+    /// `docker stats` does) next to what it means for the whole machine, so it reconciles with
+    /// the header's host-normalized cpu.
+    static func cpuSummary(_ sample: ResourceSample) -> String {
+        let cpus = max(1, sample.cpuCount)
+        return "\(Format.percent(sample.cpuPercent)) · \(Format.fixed(sample.cpuPercent / 100, decimals: 2)) of \(cpus) "
+            + "core\(cpus == 1 ? "" : "s") · \(Format.percent(sample.normalizedCPUPercent)) of host"
+    }
+
+    /// The cpu and mem sparklines, scaled to capacity (every core; the memory limit) rather than
+    /// to the series' own peak, so a steady 2 cores out of 24 does not draw as a full bar. Memory
+    /// falls back to its own peak when the container has no limit.
+    static func overviewSparklines(cpu: [Double], memory: [Double], latest: ResourceSample?,
+                                   width: Int) -> (cpu: String, memory: String) {
+        let cpuMaximum = latest.map { Double(max(1, $0.cpuCount)) * 100 }
+        let memoryMaximum = latest.flatMap { $0.memoryLimit > 0 ? Double($0.memoryLimit) : nil }
+        return (Sparkline.render(values: cpu, width: width, maximum: cpuMaximum),
+                Sparkline.render(values: memory, width: width, maximum: memoryMaximum))
+    }
+
     static func containerLines(_ container: Container, details: ContainerDetails?, sample: ResourceSample?) -> [Line] {
         var lines: [Line] = [
             ("id", container.shortID, nil),
@@ -94,7 +114,7 @@ enum DetailView {
             lines.append(("compose", "\(project) / \(container.composeService ?? "?")", .accent))
         }
         if let sample, container.state.isActive {
-            lines.append(("cpu", Format.percent(sample.cpuPercent), nil))
+            lines.append(("cpu", cpuSummary(sample), nil))
             let limit = sample.memoryLimit > 0 ? " / \(Format.bytes(sample.memoryLimit))" : ""
             lines.append(("memory", Format.bytes(sample.memoryUsage) + limit, nil))
             lines.append(("net", "↓\(Format.rate(sample.networkRxRate)) ↑\(Format.rate(sample.networkTxRate))", nil))
@@ -145,12 +165,12 @@ enum DetailView {
         // Mini CPU/MEM sparklines when there is room.
         if container.state.isActive, let series = context.snapshot.metrics.series[container.id], area.height >= 8 {
             let width = max(1, area.width - 5)
+            let lines = overviewSparklines(cpu: series.cpu.elements, memory: series.memory.elements,
+                                           latest: context.snapshot.metrics.latest[container.id], width: width)
             buffer.write("cpu ", x: area.x, y: area.y, style: theme.style(.muted))
-            buffer.write(Sparkline.render(values: series.cpu.elements, width: width), x: area.x + 4, y: area.y,
-                         style: theme.style(.cpu))
+            buffer.write(lines.cpu, x: area.x + 4, y: area.y, style: theme.style(.cpu))
             buffer.write("mem ", x: area.x, y: area.y + 1, style: theme.style(.muted))
-            buffer.write(Sparkline.render(values: series.memory.elements, width: width), x: area.x + 4, y: area.y + 1,
-                         style: theme.style(.memory))
+            buffer.write(lines.memory, x: area.x + 4, y: area.y + 1, style: theme.style(.memory))
             area = area.inset(top: 3)
             if context.snapshot.metrics.latest[container.id]?.gpuPercent != nil, area.height >= 6 {
                 buffer.write("gpu ", x: area.x, y: area.y - 1, style: theme.style(.muted))
