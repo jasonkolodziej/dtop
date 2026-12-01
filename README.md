@@ -121,8 +121,11 @@ Every archive has a `.sha256` file and, when the signing secrets are set, a `.as
 at run time, so TLS endpoints need `libssl3` (or 1.1) installed.
 
 ```bash
-wget https://github.com/jasonkolodziej/dtop/releases/download/v0.1.0/dtop-rust-0.1.0-linux-x86_64.tar.gz{,.sha256}
-sha256sum -c dtop-rust-0.1.0-linux-x86_64.tar.gz.sha256 && tar xzf dtop-rust-0.1.0-linux-x86_64.tar.gz
+DTOP_VERSION=1.0.1
+wget https://github.com/jasonkolodziej/dtop/releases/download/v${DTOP_VERSION}/dtop-rust-${DTOP_VERSION}-linux-x86_64.tar.gz{,.sha256}
+sha256sum -c dtop-rust-${DTOP_VERSION}-linux-x86_64.tar.gz.sha256 && tar xzf dtop-rust-${DTOP_VERSION}-linux-x86_64.tar.gz
+# optional
+unset DTOP_VERSION
 ```
 
 dtop finds Docker the way the Docker CLI does:
