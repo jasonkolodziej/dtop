@@ -1315,3 +1315,34 @@ fn detail_sparklines_scale_to_capacity_not_their_own_peak() {
     let (_, memory) = views::overview_sparklines(&[0.0, 0.0], &[1.0, 2.0], Some(&unlimited), 2);
     assert_eq!(memory, "▅█");
 }
+
+#[test]
+fn unmeasured_gpu_use_reads_unknown_not_idle() {
+    use dtop_core::gpu::{GpuDevice, GpuProcessUsage, GpuSample, GpuVendor};
+    let process = |pid, container: &str, utilization, unmeasured| GpuProcessUsage {
+        pid,
+        device_id: "drm:0000:03:00.0".into(),
+        utilization,
+        memory_bytes: Some(1),
+        container_id: Some(container.into()),
+        unmeasured,
+    };
+    let gpu = GpuSample {
+        devices: vec![GpuDevice::new("drm:0000:03:00.0", GpuVendor::Amd, "gpu")],
+        processes: vec![
+            process(1, "busy", Some(30.0), false),
+            process(2, "rocm", None, true),
+        ],
+        process_attribution_complete: true,
+        ..Default::default()
+    };
+    let mut samples: BTreeMap<String, ResourceSample> = ["busy", "rocm", "idle"]
+        .into_iter()
+        .map(|id| (id.to_string(), ResourceSample::default()))
+        .collect();
+    dtop_app::refresher::attribute_gpu(&gpu, &mut samples);
+    assert_eq!(samples["busy"].gpu_percent, Some(30.0));
+    assert_eq!(samples["rocm"].gpu_percent, None);
+    assert_eq!(samples["rocm"].gpu_memory, Some(1));
+    assert_eq!(samples["idle"].gpu_percent, Some(0.0));
+}

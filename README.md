@@ -547,10 +547,16 @@ GPU notes:
 
    ROCm compute work bypasses the kernel scheduler that fdinfo's busy counters come from, so
    the Rust version also reads amdkfd's world-readable `/sys/class/kfd/kfd/proc/<pid>/`. Each
-   ROCm process gets its VRAM (`vram_<gpu>`) and, as its utilization, the share of the GPU's
-   compute units it occupies at that moment (`stats_<gpu>/cu_occupancy` over the CU count in
-   the KFD topology). A process seen both there and in fdinfo is counted once, with the larger
-   of each reading. AMD's `rocm_smi_lib` isn't used: it is in maintenance mode (critical fixes
+   ROCm process gets its VRAM (`vram_<gpu>`). For its utilization:
+   - When it is the only ROCm process on the GPU (and every process is readable), it gets the
+     GPU's busy percent minus what the DRM clients measured in fdinfo account for. That is the
+     same time-based measure as the GPU's own figure.
+   - When several ROCm processes share a GPU, each gets the share of compute units it occupies
+     at that moment (`stats_<gpu>/cu_occupancy` over the CU count in the KFD topology).
+     Where the kernel doesn't provide `cu_occupancy` (it is implemented mainly for gfx9-class
+     GPUs), such a process shows `-` (unknown), never a false `0.0`.
+
+   A process seen both there and in fdinfo is counted once. AMD's `rocm_smi_lib` isn't used: it is in maintenance mode (critical fixes
    only since ROCm 7.0), and both it and its successor AMD SMI read the same kernel files dtop
    reads directly. See [ADR 0002](.github/plans/0002-gpu-monitoring-sources.md).
 3. macOS shows the Mac's own GPU. Containers on macOS run in Docker Desktop's Linux VM, which
