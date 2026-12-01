@@ -88,6 +88,9 @@ final class AppleTLSConnection: DockerConnection, TLSSessionInfo, @unchecked Sen
         let verifyPeer = configuration.verifyPeer
         let state = self.state
         sec_protocol_options_set_verify_block(security, { _, trust, complete in
+            // Verification is on by default; it is skipped only when the user explicitly opts
+            // out the way the Docker CLI does (`--tls` without `--tlsverify`, or a context with
+            // SkipTLSVerify), and the host is then labelled "TLS, unverified" in the UI.
             guard verifyPeer else {
                 complete(true)
                 return

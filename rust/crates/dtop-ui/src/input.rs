@@ -13,7 +13,8 @@ impl Modifiers {
 
     /// xterm encodes modifiers as `1 + bitmask(shift=1, alt=2, ctrl=4)`.
     pub fn from_xterm(parameter: i64) -> Modifiers {
-        Modifiers(((parameter - 1).max(0) & 7) as u8)
+        // Saturating: the parameter comes straight from terminal input and may be any i64.
+        Modifiers((parameter.saturating_sub(1).max(0) & 7) as u8)
     }
 
     pub fn contains(self, other: Modifiers) -> bool {
@@ -391,9 +392,13 @@ impl InputParser {
             if final_byte == b'M' || final_byte == b'm' {
                 let numbers: Vec<Option<i64>> = sgr.split(';').map(|n| n.parse().ok()).collect();
                 let event = match numbers[..] {
-                    [Some(code), Some(x), Some(y)] => {
-                        mouse_event(code, x - 1, y - 1, final_byte == b'm', false)
-                    }
+                    [Some(code), Some(x), Some(y)] => mouse_event(
+                        code,
+                        x.saturating_sub(1),
+                        y.saturating_sub(1),
+                        final_byte == b'm',
+                        false,
+                    ),
                     _ => None,
                 };
                 return Parse::Event(event.map(InputEvent::Mouse), length);
@@ -509,7 +514,10 @@ fn mouse_event(code: i64, x: i64, y: i64, is_release: bool, legacy: bool) -> Opt
         modifiers.insert(Modifiers::CTRL);
     }
     let low = code & 3;
-    let (x, y) = (x as i32, y as i32);
+    // Coordinates outside the i32 range cannot be on screen; drop them instead of wrapping.
+    let (Ok(x), Ok(y)) = (i32::try_from(x), i32::try_from(y)) else {
+        return None;
+    };
     if code & 64 != 0 {
         let button = [
             MouseButton::WheelUp,
@@ -553,6 +561,25 @@ fn mouse_event(code: i64, x: i64, y: i64, is_release: bool, legacy: bool) -> Opt
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn extreme_parameters_do_not_overflow() {
+        assert_eq!(Modifiers::from_xterm(i64::MIN), Modifiers::NONE);
+        assert_eq!(
+            Modifiers::from_xterm(i64::MAX).0,
+            ((i64::MAX - 1) & 7) as u8
+        );
+        let mut parser = InputParser::default();
+        let min = i64::MIN.to_string();
+        let big = (i64::from(i32::MAX) + 10).to_string();
+        for report in [
+            format!("\x1b[<0;{min};{min}M"),
+            format!("\x1b[<0;{big};5M"),
+            format!("\x1b[1;{min}A"),
+        ] {
+            let _ = parser.feed(report.as_bytes());
+        }
+    }
     use super::*;
 
     fn parse_all(bytes: &[u8]) -> Vec<InputEvent> {

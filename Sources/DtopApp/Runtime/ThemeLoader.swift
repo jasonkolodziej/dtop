@@ -30,7 +30,10 @@ public struct ThemeLoader: Sendable {
         let looksLikePath = nameOrPath.contains("/") || nameOrPath.contains("\\") || nameOrPath.hasSuffix(".theme")
         var candidates: [String] = []
         if looksLikePath { candidates.append(nameOrPath) }
-        if let themesDirectory {
+        // Only a bare file name is looked up in the themes directory, so a name such as
+        // `../../etc/x` cannot resolve to a file outside it. Paths are honoured only as the
+        // explicit path the user typed, above.
+        if let themesDirectory, Self.isPlainFileName(nameOrPath) {
             let file = nameOrPath.hasSuffix(".theme") ? nameOrPath : nameOrPath + ".theme"
             candidates.append(joinPath([themesDirectory, file], platform: platform))
         }
@@ -46,6 +49,15 @@ public struct ThemeLoader: Sendable {
         let builtIns = Theme.builtIn.map(\.name).joined(separator: ", ")
         let location = themesDirectory.map { " or a file in \($0)" } ?? ""
         throw ConfigurationError("unknown theme '\(nameOrPath)' — use one of \(builtIns)\(location)")
+    }
+
+    /// True for a single path component: no separators, not `.` or `..`, no NUL.
+    static func isPlainFileName(_ name: String) -> Bool {
+        let stem = name.hasSuffix(".theme") ? String(name.dropLast(6)) : name
+        return !stem.isEmpty && stem != "." && stem != ".."
+            // Unicode scalars, not Characters: a separator followed by a combining mark is one
+            // Character that would not compare equal to "/", yet the file system still sees "/".
+            && !name.unicodeScalars.contains(where: { $0 == "/" || $0 == "\\" || $0 == "\0" })
     }
 
     static func baseName(of path: String, platform: Platform) -> String {

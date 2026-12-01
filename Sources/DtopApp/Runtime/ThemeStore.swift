@@ -52,6 +52,9 @@ public struct ThemeStore: Sendable {
         guard let configDirectory, let configFile, let themesDirectory else {
             throw ConfigurationError("cannot save themes: no config directory — set HOME or XDG_CONFIG_HOME (APPDATA on Windows)")
         }
+        guard ThemeLoader.isPlainFileName(name) else {
+            throw ConfigurationError("cannot save theme '\(name)': a theme name cannot contain '/', '\\' or be '.' or '..'")
+        }
         var themeFile: String?
         let isUnmodifiedBuiltIn = Theme.builtIn.contains { $0 == theme && $0.name == name }
         do {

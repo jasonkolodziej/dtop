@@ -259,11 +259,21 @@ pub struct ScreenBuffer {
 
 impl ScreenBuffer {
     pub fn new(width: i32, height: i32) -> ScreenBuffer {
-        let (w, h) = (width.max(0), height.max(0));
+        let (w, h) = Self::fitted_size(width, height);
         ScreenBuffer {
             width: w,
             height: h,
-            cells: vec![Cell::BLANK; (w * h) as usize],
+            cells: vec![Cell::BLANK; w as usize * h as usize],
+        }
+    }
+
+    /// Non-negative dimensions whose product fits in i32. Cell indices are computed as
+    /// `y * width + x` in i32, so the height is shrunk when the product would overflow.
+    fn fitted_size(width: i32, height: i32) -> (i32, i32) {
+        let (w, h) = (width.max(0), height.max(0));
+        match w.checked_mul(h) {
+            Some(_) => (w, h),
+            None => (w, i32::MAX / w),
         }
     }
 
@@ -440,6 +450,16 @@ impl ScreenBuffer {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn huge_dimensions_do_not_overflow_the_cell_count() {
+        assert_eq!(ScreenBuffer::new(i32::MAX, 0).cells.len(), 0);
+        assert_eq!(ScreenBuffer::fitted_size(-5, 3), (0, 3));
+        assert_eq!(ScreenBuffer::fitted_size(80, 24), (80, 24));
+        let (w, h) = ScreenBuffer::fitted_size(1 << 20, 1 << 20);
+        assert_eq!(w, 1 << 20);
+        assert!(w.checked_mul(h).is_some());
+    }
     use super::*;
 
     #[test]
