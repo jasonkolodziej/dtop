@@ -55,7 +55,9 @@ public struct ThemeLoader: Sendable {
     static func isPlainFileName(_ name: String) -> Bool {
         let stem = name.hasSuffix(".theme") ? String(name.dropLast(6)) : name
         return !stem.isEmpty && stem != "." && stem != ".."
-            && !name.contains(where: { $0 == "/" || $0 == "\\" || $0 == "\0" })
+            // Unicode scalars, not Characters: a separator followed by a combining mark is one
+            // Character that would not compare equal to "/", yet the file system still sees "/".
+            && !name.unicodeScalars.contains(where: { $0 == "/" || $0 == "\\" || $0 == "\0" })
     }
 
     static func baseName(of path: String, platform: Platform) -> String {

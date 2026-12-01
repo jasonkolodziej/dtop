@@ -235,7 +235,13 @@ impl ExporterUrl {
         };
         let (host, port) = if let Some(bracketed) = authority.strip_prefix('[') {
             let (host, after) = bracketed.split_once(']').ok_or_else(invalid)?;
-            (host, after.strip_prefix(':'))
+            // Nothing but an optional `:port` may follow the bracketed host, so user info
+            // such as `[::1]@elsewhere` cannot slip past the host check below.
+            let port = match after {
+                "" => None,
+                _ => Some(after.strip_prefix(':').ok_or_else(invalid)?),
+            };
+            (host, port)
         } else {
             match authority.rsplit_once(':') {
                 Some((host, port)) => (host, Some(port)),
@@ -367,6 +373,8 @@ mod tests {
             "http://ho st:9400/metrics",
             "http://host\r\n:9400/",
             "http://host#frag",
+            "http://[::1]@public.example/metrics",
+            "http://[::1]x:9400/metrics",
         ] {
             assert!(ExporterUrl::parse(bad).is_err(), "{bad:?}");
         }
