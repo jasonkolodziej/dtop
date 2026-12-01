@@ -465,7 +465,7 @@ pub fn attribute_gpu(gpu: &GpuSample, samples: &mut BTreeMap<String, ResourceSam
     let usage = gpu.usage_by_container();
     for (id, sample) in samples.iter_mut() {
         if let Some((utilization, memory)) = usage.get(id) {
-            sample.gpu_percent = Some(*utilization);
+            sample.gpu_percent = *utilization;
             sample.gpu_memory = Some(*memory);
         } else if gpu.process_attribution_complete {
             sample.gpu_percent = Some(0.0);

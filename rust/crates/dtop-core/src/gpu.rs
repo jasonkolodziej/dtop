@@ -78,6 +78,9 @@ pub struct GpuProcessUsage {
     pub memory_bytes: Option<u64>,
     /// The Docker container the process belongs to (from its cgroup).
     pub container_id: Option<String>,
+    /// The process uses the GPU in a way no counter measures (ROCm compute on a GPU without
+    /// KFD `cu_occupancy`), so its utilization is unknown rather than 0.
+    pub unmeasured: bool,
 }
 
 /// One GPU polling round.
@@ -110,20 +113,24 @@ impl GpuSample {
     }
 
     /// Usage per container: utilization summed per device then averaged across all devices (one
-    /// container saturating one of two GPUs reads 50%), memory summed.
-    pub fn usage_by_container(&self) -> BTreeMap<String, (f64, u64)> {
+    /// container saturating one of two GPUs reads 50%), memory summed. Utilization is `None`
+    /// when any of the container's processes is unmeasured: a partial sum would read as idle.
+    pub fn usage_by_container(&self) -> BTreeMap<String, (Option<f64>, u64)> {
         let device_count = self.devices.len().max(1) as f64;
-        let mut result: BTreeMap<String, (f64, u64)> = BTreeMap::new();
+        let mut result: BTreeMap<String, (Option<f64>, u64)> = BTreeMap::new();
         for p in &self.processes {
             let Some(container) = &p.container_id else {
                 continue;
             };
-            let entry = result.entry(container.clone()).or_insert((0.0, 0));
-            entry.0 += p.utilization.unwrap_or(0.0) / device_count;
+            let entry = result.entry(container.clone()).or_insert((Some(0.0), 0));
+            entry.0 = match (entry.0, p.unmeasured) {
+                (Some(total), false) => Some(total + p.utilization.unwrap_or(0.0) / device_count),
+                _ => None,
+            };
             entry.1 = entry.1.wrapping_add(p.memory_bytes.unwrap_or(0));
         }
         for value in result.values_mut() {
-            value.0 = value.0.min(100.0);
+            value.0 = value.0.map(|u| u.min(100.0));
         }
         result
     }
@@ -861,6 +868,7 @@ impl SystemGpuCollector {
                     utilization: None,
                     memory_bytes: memory,
                     container_id: None,
+                    unmeasured: false,
                 },
             );
         }
@@ -876,6 +884,7 @@ impl SystemGpuCollector {
                     utilization: None,
                     memory_bytes: None,
                     container_id: None,
+                    unmeasured: false,
                 });
             entry.utilization = row.sm;
             // --query-compute-apps is exact for compute processes; pmon's `fb` fills in the
@@ -1047,6 +1056,7 @@ impl SystemGpuCollector {
                 utilization: client_usage.map(DrmClientUsage::busiest),
                 memory_bytes: (client.device_memory() > 0).then(|| client.device_memory()),
                 container_id: self.container_id(pid),
+                unmeasured: false,
             });
         }
         if cards.iter().any(|(d, _)| d.vendor == GpuVendor::Amd) {
@@ -1055,9 +1065,17 @@ impl SystemGpuCollector {
                 .filter(|(d, _)| d.vendor == GpuVendor::Amd)
                 .map(|(_, pdev)| pdev.clone())
                 .collect();
+            // ROCm compute runs on user-mode queues that never show in fdinfo engine time, so
+            // KFD processes need their own estimate (`occupancy` = KFD's cu_occupancy reading).
+            let mut rocm: HashMap<(i64, String), Option<f64>> = HashMap::new();
             for process in self.collect_kfd(&amd, &mut unreadable) {
+                rocm.insert(
+                    (process.pid, process.device_id.clone()),
+                    process.utilization,
+                );
                 merge_process(&mut processes, process);
             }
+            attribute_rocm(&mut processes, &rocm, &cards, unreadable == 0);
         }
         // Intel has no busy-percent file: device utilization and memory are summed from its
         // clients. With any process unreadable (any non-root run) that sum misses whatever those
@@ -1174,6 +1192,7 @@ impl SystemGpuCollector {
                     utilization,
                     memory_bytes: vram,
                     container_id: self.container_id(pid),
+                    unmeasured: false,
                 });
             }
         }
@@ -1235,6 +1254,84 @@ pub fn kfd_pci_address(properties: &HashMap<String, u64>) -> Option<String> {
         (location >> 3) & 0x1f,
         location & 0x7
     ))
+}
+
+/// Sets the utilization of ROCm (KFD) processes, whose compute work no fdinfo counter sees.
+///
+/// With exactly one ROCm process on an AMD GPU whose busy percent is known, and every process
+/// readable, that GPU's busy time minus what the measured DRM clients account for is that
+/// process's: the same time-based measure as the device's own GPU%. KFD's `cu_occupancy` is only
+/// a snapshot of compute units in use at this instant (0 between short kernels), and many GPUs
+/// and kernels (it is implemented mainly for gfx9-class GPUs) do not provide it at all.
+///
+/// With several ROCm processes on one GPU that remainder cannot be split honestly: each keeps its
+/// `cu_occupancy` reading, and one without it is marked unmeasured (unknown, not idle).
+fn attribute_rocm(
+    processes: &mut Vec<GpuProcessUsage>,
+    rocm: &HashMap<(i64, String), Option<f64>>,
+    cards: &[(GpuDevice, String)],
+    complete: bool,
+) {
+    // One entry per ROCm process and GPU: a process with several DRM clients has several
+    // entries, and would otherwise count as several ROCm processes. Its clients' measured
+    // utilization is summed; memory takes the largest reading (KFD's covers the whole process).
+    let mut merged: Vec<GpuProcessUsage> = Vec::with_capacity(processes.len());
+    for process in processes.drain(..) {
+        let key = (process.pid, process.device_id.clone());
+        let existing = rocm
+            .contains_key(&key)
+            .then(|| {
+                merged
+                    .iter_mut()
+                    .find(|p| p.pid == process.pid && p.device_id == process.device_id)
+            })
+            .flatten();
+        match existing {
+            Some(existing) => {
+                existing.utilization = match (existing.utilization, process.utilization) {
+                    (Some(a), Some(b)) => Some(a + b),
+                    (a, b) => a.or(b),
+                };
+                existing.memory_bytes = existing.memory_bytes.max(process.memory_bytes);
+            }
+            None => merged.push(process),
+        }
+    }
+    *processes = merged;
+
+    for (device, pdev) in cards.iter().filter(|(d, _)| d.vendor == GpuVendor::Amd) {
+        let device_id = format!("drm:{pdev}");
+        let is_rocm = |p: &GpuProcessUsage| rocm.contains_key(&(p.pid, p.device_id.clone()));
+        let on_device = processes.iter().filter(|p| p.device_id == device_id);
+        let rocm_count = on_device.clone().filter(|p| is_rocm(p)).count();
+        if rocm_count == 0 {
+            continue;
+        }
+        // Every other client must have a reading: a DRM client on its first poll has none yet,
+        // and treating it as 0 would hand its work to the ROCm process.
+        let others: Option<f64> = on_device
+            .filter(|p| !is_rocm(p))
+            .map(|p| p.utilization)
+            .sum();
+        let remainder = match (device.utilization, others, complete, rocm_count) {
+            (Some(busy), Some(others), true, 1) => Some((busy - others).clamp(0.0, 100.0)),
+            _ => None,
+        };
+        for process in processes.iter_mut().filter(|p| p.device_id == device_id) {
+            let Some(&cu_occupancy) = rocm.get(&(process.pid, process.device_id.clone())) else {
+                continue;
+            };
+            // The remainder already includes this process's own DRM-measured work. Without it,
+            // occupancy is a lower bound next to measured DRM work, so the larger wins; with no
+            // occupancy the process's compute is unknown.
+            process.utilization = match (remainder, cu_occupancy) {
+                (Some(remainder), _) => Some(remainder),
+                (None, Some(occupancy)) => Some(occupancy.max(process.utilization.unwrap_or(0.0))),
+                (None, None) => None,
+            };
+            process.unmeasured = process.utilization.is_none();
+        }
+    }
 }
 
 /// Adds `process` to `processes`, combining it with an entry for the same process and GPU
@@ -1599,10 +1696,11 @@ mod tests {
                 utilization: Some(100.0),
                 memory_bytes: Some(5),
                 container_id: Some("c".into()),
+                unmeasured: false,
             }],
             ..Default::default()
         };
-        assert_eq!(sample.usage_by_container()["c"], (50.0, 5));
+        assert_eq!(sample.usage_by_container()["c"], (Some(50.0), 5));
     }
 
     struct FakeFs(BTreeMap<String, String>, BTreeMap<String, String>);
@@ -1841,7 +1939,10 @@ mod tests {
         // A compute process keeps --query-compute-apps' exact figure.
         assert_eq!(process(4242).memory_bytes, Some(1536 * 1_048_576));
         assert_eq!(process(4242).utilization, Some(60.0));
-        assert_eq!(sample.usage_by_container()[&id], (3.0, 45 * 1_048_576));
+        assert_eq!(
+            sample.usage_by_container()[&id],
+            (Some(3.0), 45 * 1_048_576)
+        );
     }
 
     /// An AMD GPU at 0000:03:00.0 with 76 compute units, whose KFD process 77 (in a container)
@@ -1894,10 +1995,13 @@ mod tests {
         assert_eq!(p.pid, 77);
         assert_eq!(p.device_id, "drm:0000:03:00.0");
         assert_eq!(p.memory_bytes, Some(2 * 1024 * 1_048_576));
-        assert!((p.utilization.unwrap() - 25.0).abs() < 1e-9);
+        // The only ROCm process on a GPU that is 40% busy, with no other client: all 40% is its
+        // (cu_occupancy's 25% is just the compute units in use at this instant).
+        assert!((p.utilization.unwrap() - 40.0).abs() < 1e-9);
+        assert!(!p.unmeasured);
         assert!(sample.process_attribution_complete);
         let (utilization, memory) = sample.usage_by_container()[&id];
-        assert!((utilization - 25.0).abs() < 1e-9);
+        assert!((utilization.unwrap() - 40.0).abs() < 1e-9);
         assert_eq!(memory, 2 * 1024 * 1_048_576);
     }
 
@@ -1926,7 +2030,212 @@ mod tests {
         let sample = collector.sample(0.0);
         assert_eq!(sample.processes.len(), 1, "{:?}", sample.processes);
         assert_eq!(sample.processes[0].memory_bytes, Some(2 * 1024 * 1_048_576));
-        assert!((sample.processes[0].utilization.unwrap() - 25.0).abs() < 1e-9);
+        assert!((sample.processes[0].utilization.unwrap() - 40.0).abs() < 1e-9);
+    }
+
+    /// A ROCm learner on a GPU without cu_occupancy (a Radeon 890M iGPU): its compute never shows in
+    /// fdinfo, so it read 0.0 while the GPU was 99% busy. It now gets the busy time the measured
+    /// DRM clients (another container at 10%) do not account for.
+    #[test]
+    fn a_lone_rocm_process_gets_the_busy_time_fdinfo_cannot_see() {
+        let learner = "f".repeat(64);
+        let desktop = "a".repeat(64);
+        let mut files = amd_kfd_files(&learner);
+        files.remove("/sys/class/kfd/kfd/proc/77/stats_53418/cu_occupancy");
+        files.insert(
+            "/sys/class/drm/card1/device/gpu_busy_percent".into(),
+            "99\n".into(),
+        );
+        let fdinfo = |client: u32, ns: u64| {
+            format!("drm-driver: amdgpu\ndrm-client-id: {client}\ndrm-pdev: 0000:03:00.0\ndrm-engine-gfx: {ns} ns\n")
+        };
+        files.insert("/proc/77/fdinfo/9".into(), fdinfo(5, 0));
+        files.insert("/proc/88/fdinfo/4".into(), fdinfo(6, 0));
+        files.insert("/proc/88/cgroup".into(), format!("0::/docker/{desktop}\n"));
+        let links: BTreeMap<String, String> = [
+            (
+                "/proc/77/fd/9".to_string(),
+                "/dev/dri/renderD129".to_string(),
+            ),
+            (
+                "/proc/88/fd/4".to_string(),
+                "/dev/dri/renderD129".to_string(),
+            ),
+        ]
+        .into();
+        let collector = SystemGpuCollector::new(
+            Platform::Linux,
+            None,
+            Arc::new(FakeFs(files.clone(), links.clone())),
+            Arc::new(NoRunner),
+            "/proc",
+            "/sys/class/drm",
+        );
+        collector.sample(0.0);
+        files.insert("/proc/77/fdinfo/9".into(), fdinfo(5, 1_000_000));
+        files.insert("/proc/88/fdinfo/4".into(), fdinfo(6, 100_000_000));
+        let collector = SystemGpuCollector {
+            file_system: Arc::new(FakeFs(files, links)),
+            ..collector
+        };
+        let sample = collector.sample(1.0);
+        assert!(sample.process_attribution_complete);
+        let usage = sample.usage_by_container();
+        assert!((usage[&desktop].0.unwrap() - 10.0).abs() < 1e-9);
+        assert!(
+            (usage[&learner].0.unwrap() - 89.0).abs() < 1e-9,
+            "{usage:?}"
+        );
+    }
+
+    /// Runs two polls one second apart, with `second` replacing files before the second one.
+    fn two_polls(
+        files: BTreeMap<String, String>,
+        links: BTreeMap<String, String>,
+        second: &[(&str, String)],
+        second_links: &[(&str, &str)],
+    ) -> GpuSample {
+        let collector = SystemGpuCollector::new(
+            Platform::Linux,
+            None,
+            Arc::new(FakeFs(files.clone(), links.clone())),
+            Arc::new(NoRunner),
+            "/proc",
+            "/sys/class/drm",
+        );
+        collector.sample(0.0);
+        let mut files = files;
+        let mut links = links;
+        for (path, text) in second {
+            files.insert(path.to_string(), text.clone());
+        }
+        for (path, target) in second_links {
+            links.insert(path.to_string(), target.to_string());
+        }
+        let collector = SystemGpuCollector {
+            file_system: Arc::new(FakeFs(files, links)),
+            ..collector
+        };
+        collector.sample(1.0)
+    }
+
+    fn amdgpu_fdinfo(client: u32, ns: u64) -> String {
+        format!("drm-driver: amdgpu\ndrm-client-id: {client}\ndrm-pdev: 0000:03:00.0\ndrm-engine-gfx: {ns} ns\n")
+    }
+
+    /// A ROCm process with two DRM clients is still one process: it gets the remainder once.
+    #[test]
+    fn a_rocm_process_with_several_drm_clients_counts_once() {
+        let id = "3".repeat(64);
+        let mut files = amd_kfd_files(&id);
+        files.remove("/sys/class/kfd/kfd/proc/77/stats_53418/cu_occupancy");
+        files.insert("/proc/77/fdinfo/9".into(), amdgpu_fdinfo(5, 0));
+        files.insert("/proc/77/fdinfo/10".into(), amdgpu_fdinfo(6, 0));
+        let links: BTreeMap<String, String> = [
+            (
+                "/proc/77/fd/9".to_string(),
+                "/dev/dri/renderD129".to_string(),
+            ),
+            (
+                "/proc/77/fd/10".to_string(),
+                "/dev/dri/renderD129".to_string(),
+            ),
+        ]
+        .into();
+        let sample = two_polls(
+            files,
+            links,
+            &[
+                ("/proc/77/fdinfo/9", amdgpu_fdinfo(5, 10_000_000)),
+                ("/proc/77/fdinfo/10", amdgpu_fdinfo(6, 10_000_000)),
+            ],
+            &[],
+        );
+        assert_eq!(sample.processes.len(), 1, "{:?}", sample.processes);
+        let usage = sample.usage_by_container();
+        assert!((usage[&id].0.unwrap() - 40.0).abs() < 1e-9, "{usage:?}");
+    }
+
+    /// A DRM client on its first poll has no reading yet: its work must not be handed to the
+    /// ROCm process, which stays unknown (no cu_occupancy) until every client is measured.
+    #[test]
+    fn a_new_drm_client_blocks_the_remainder_until_it_is_measured() {
+        let id = "4".repeat(64);
+        let mut files = amd_kfd_files(&id);
+        files.remove("/sys/class/kfd/kfd/proc/77/stats_53418/cu_occupancy");
+        let sample = two_polls(
+            files,
+            BTreeMap::new(),
+            &[("/proc/88/fdinfo/4", amdgpu_fdinfo(9, 500_000_000))],
+            &[("/proc/88/fd/4", "/dev/dri/renderD129")],
+        );
+        let learner = sample.processes.iter().find(|p| p.pid == 77).unwrap();
+        assert_eq!(learner.utilization, None);
+        assert!(learner.unmeasured);
+        assert_eq!(sample.usage_by_container()[&id].0, None);
+    }
+
+    /// Without a remainder, measured DRM work is kept when cu_occupancy reads lower.
+    #[test]
+    fn occupancy_does_not_hide_measured_drm_work() {
+        let first = "5".repeat(64);
+        let second = "6".repeat(64);
+        let mut files = amd_kfd_files(&first);
+        files.insert(
+            "/sys/class/kfd/kfd/proc/77/stats_53418/cu_occupancy".into(),
+            "0\n".into(),
+        );
+        files.insert(
+            "/sys/class/kfd/kfd/proc/78/vram_53418".into(),
+            "1048576\n".into(),
+        );
+        files.insert(
+            "/sys/class/kfd/kfd/proc/78/stats_53418/cu_occupancy".into(),
+            "38\n".into(),
+        );
+        files.insert("/proc/78/cgroup".into(), format!("0::/docker/{second}\n"));
+        files.insert("/proc/77/fdinfo/9".into(), amdgpu_fdinfo(5, 0));
+        let links: BTreeMap<String, String> = [(
+            "/proc/77/fd/9".to_string(),
+            "/dev/dri/renderD129".to_string(),
+        )]
+        .into();
+        let sample = two_polls(
+            files,
+            links,
+            &[("/proc/77/fdinfo/9", amdgpu_fdinfo(5, 600_000_000))],
+            &[],
+        );
+        let usage = sample.usage_by_container();
+        assert!((usage[&first].0.unwrap() - 60.0).abs() < 1e-9, "{usage:?}");
+        assert!((usage[&second].0.unwrap() - 50.0).abs() < 1e-9, "{usage:?}");
+    }
+
+    /// Two ROCm processes on one GPU: the remainder cannot be split, so one with cu_occupancy
+    /// keeps it and one without is unknown, never 0.
+    #[test]
+    fn several_rocm_processes_keep_cu_occupancy_or_are_unknown() {
+        let first = "1".repeat(64);
+        let second = "2".repeat(64);
+        let mut files = amd_kfd_files(&first);
+        files.insert(
+            "/sys/class/kfd/kfd/proc/78/vram_53418".into(),
+            "1048576\n".into(),
+        );
+        files.insert("/proc/78/cgroup".into(), format!("0::/docker/{second}\n"));
+        let collector = SystemGpuCollector::new(
+            Platform::Linux,
+            None,
+            Arc::new(FakeFs(files, BTreeMap::new())),
+            Arc::new(NoRunner),
+            "/proc",
+            "/sys/class/drm",
+        );
+        let sample = collector.sample(0.0);
+        let usage = sample.usage_by_container();
+        assert!((usage[&first].0.unwrap() - 25.0).abs() < 1e-9);
+        assert_eq!(usage[&second], (None, 1_048_576));
+        assert!(sample.processes.iter().any(|p| p.pid == 78 && p.unmeasured));
     }
 
     #[test]
