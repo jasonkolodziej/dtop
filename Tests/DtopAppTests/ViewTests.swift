@@ -51,6 +51,14 @@ struct AppViewTests {
                                      size: TerminalSize(columns: columns, rows: rows), clock: "12:34:56", now: 1_000))
     }
 
+    @Test("detail cpu reconciles per-core percent with cores and host share")
+    func cpuSummary() {
+        let busy = ResourceSample(cpuPercent: 191, cpuCount: 24)
+        #expect(DetailView.cpuSummary(busy) == "191.0% · 1.91 of 24 cores · 8.0% of host")
+        let single = ResourceSample(cpuPercent: 50, cpuCount: 1)
+        #expect(DetailView.cpuSummary(single) == "50.0% · 0.50 of 1 core · 50.0% of host")
+    }
+
     @Test("header shows docker version, host facts, counts and the clock")
     func header() {
         let line = render().buffer.text(row: 0)

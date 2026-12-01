@@ -33,7 +33,10 @@ rendering.
 
 - **Real-time monitoring**: braille CPU, memory and network graphs for the whole host, plus CPU,
   memory, network and block I/O rates per container. The numbers use the same formulas as
-  `docker stats`, covering cgroup v1, cgroup v2 and Windows containers.
+  `docker stats`, covering cgroup v1, cgroup v2 and Windows containers. Like `docker stats`,
+  a container's CPU% is per core (two busy cores = 200%), while the header's cpu panel is
+  normalized to the whole machine. The detail pane shows both, for example
+  `191.0% · 1.91 of 24 cores · 8.0% of host`.
 - **Compose-first views**: containers are grouped into projects and services from their Compose
   labels. You can fold projects and see a roll-up status (running, partial, degraded, stopped).
 - **GPU monitoring**: a host GPU utilization graph with memory use, plus per-container GPU%

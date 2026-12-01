@@ -1271,3 +1271,25 @@ fn ctrl_modifier_keys_refresh() {
         vec![AppCommand::Refresh { inventory: true }]
     );
 }
+
+#[test]
+fn detail_cpu_reconciles_per_core_percent_with_cores_and_host_share() {
+    let busy = ResourceSample {
+        cpu_percent: 191.0,
+        cpu_count: 24,
+        ..Default::default()
+    };
+    assert_eq!(
+        views::cpu_summary(&busy),
+        "191.0% · 1.91 of 24 cores · 8.0% of host"
+    );
+    let single = ResourceSample {
+        cpu_percent: 50.0,
+        cpu_count: 1,
+        ..Default::default()
+    };
+    assert_eq!(
+        views::cpu_summary(&single),
+        "50.0% · 0.50 of 1 core · 50.0% of host"
+    );
+}
