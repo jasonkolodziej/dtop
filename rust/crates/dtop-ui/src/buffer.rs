@@ -140,17 +140,21 @@ pub enum Constraint {
 }
 
 impl Constraint {
+    /// Sizes along one axis. The arithmetic runs in i64, so extreme lengths, spacings,
+    /// percentages or weights cannot overflow; every size fits back in i32 because none
+    /// exceeds `length`.
     pub fn solve(constraints: &[Constraint], length: i32, spacing: i32) -> Vec<i32> {
-        let available = (length - spacing.max(0) * (constraints.len() as i32 - 1).max(0)).max(0);
-        let mut sizes: Vec<i32> = constraints
+        let gaps = (constraints.len() as i64 - 1).max(0);
+        let available = (i64::from(length) - i64::from(spacing.max(0)) * gaps).max(0);
+        let mut sizes: Vec<i64> = constraints
             .iter()
             .map(|c| match c {
-                Constraint::Fixed(v) => (*v).max(0),
-                Constraint::Percent(v) => (available * (*v).clamp(0, 100) / 100).max(0),
+                Constraint::Fixed(v) => i64::from((*v).max(0)),
+                Constraint::Percent(v) => available * i64::from((*v).clamp(0, 100)) / 100,
                 Constraint::Fill(_) => 0,
             })
             .collect();
-        let mut overflow = sizes.iter().sum::<i32>() - available;
+        let mut overflow = sizes.iter().sum::<i64>() - available;
         for size in sizes.iter_mut().rev() {
             if overflow <= 0 {
                 break;
@@ -159,37 +163,36 @@ impl Constraint {
             *size -= cut;
             overflow -= cut;
         }
-        let remaining = (available - sizes.iter().sum::<i32>()).max(0);
-        let weights: Vec<i32> = constraints
+        let remaining = (available - sizes.iter().sum::<i64>()).max(0);
+        let weights: Vec<i64> = constraints
             .iter()
-            .map(|c| {
-                if let Constraint::Fill(w) = c {
-                    (*w).max(0)
-                } else {
-                    0
-                }
+            .map(|c| match c {
+                Constraint::Fill(w) => i64::from((*w).max(0)),
+                _ => 0,
             })
             .collect();
-        let total: i32 = weights.iter().sum();
-        if total <= 0 || remaining <= 0 {
-            return sizes;
-        }
-        let mut distributed = 0;
-        for (i, w) in weights.iter().enumerate().filter(|(_, w)| **w > 0) {
-            let share = remaining * w / total;
-            sizes[i] += share;
-            distributed += share;
-        }
-        // Hand out the rounding remainder one column at a time, first fills first.
-        let mut leftover = remaining - distributed;
-        for (i, _) in weights.iter().enumerate().filter(|(_, w)| **w > 0) {
-            if leftover <= 0 {
-                break;
+        let total: i64 = weights.iter().sum();
+        if total > 0 && remaining > 0 {
+            let mut distributed = 0;
+            for (i, w) in weights.iter().enumerate().filter(|(_, w)| **w > 0) {
+                let share = remaining * w / total;
+                sizes[i] += share;
+                distributed += share;
             }
-            sizes[i] += 1;
-            leftover -= 1;
+            // Hand out the rounding remainder one column at a time, first fills first.
+            let mut leftover = remaining - distributed;
+            for (i, _) in weights.iter().enumerate().filter(|(_, w)| **w > 0) {
+                if leftover <= 0 {
+                    break;
+                }
+                sizes[i] += 1;
+                leftover -= 1;
+            }
         }
         sizes
+            .into_iter()
+            .map(|s| i32::try_from(s).unwrap_or(i32::MAX))
+            .collect()
     }
 }
 
@@ -450,6 +453,31 @@ impl ScreenBuffer {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn layout_solving_does_not_overflow() {
+        use Constraint::*;
+        let sizes = Constraint::solve(&[Percent(100), Fill(i32::MAX), Fill(i32::MAX)], i32::MAX, 0);
+        assert!(sizes.iter().map(|&s| i64::from(s)).sum::<i64>() <= i64::from(i32::MAX));
+        assert_eq!(
+            Constraint::solve(&[Fixed(1), Fixed(1)], i32::MIN, i32::MAX),
+            vec![0, 0]
+        );
+        let sizes = Constraint::solve(&[Fixed(i32::MAX), Fixed(i32::MAX), Fill(1)], i32::MAX, 0);
+        assert_eq!(sizes, vec![i32::MAX, 0, 0]);
+        // Fills alone, with space left and huge weights: `remaining * weight` and the weight
+        // total exceed i32, which overflowed before.
+        assert_eq!(
+            Constraint::solve(&[Fill(i32::MAX), Fill(i32::MAX)], 1000, 0),
+            vec![500, 500]
+        );
+        // The light fill's exact share is under one column; the rounding remainder goes to
+        // the first fill.
+        assert_eq!(
+            Constraint::solve(&[Fill(i32::MAX), Fill(1)], i32::MAX, 0),
+            vec![i32::MAX, 0]
+        );
+    }
 
     #[test]
     fn huge_dimensions_do_not_overflow_the_cell_count() {

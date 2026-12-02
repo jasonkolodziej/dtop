@@ -240,6 +240,8 @@ pub struct ResponseParser {
     state: State,
     buffer: Vec<u8>,
     is_head_request: bool,
+    /// Bytes of chunked trailers consumed so far, bounded like the head.
+    trailer_bytes: usize,
 }
 
 impl ResponseParser {
@@ -251,6 +253,7 @@ impl ResponseParser {
             state: State::Head,
             buffer: Vec::new(),
             is_head_request,
+            trailer_bytes: 0,
         }
     }
 
@@ -374,9 +377,24 @@ impl ResponseParser {
                 Ok(true)
             }
             State::Trailers => {
+                // Trailers are ignored, but a peer could send them without end: bound the whole
+                // section (and so any one line) by the head limit.
+                let too_long = || {
+                    DockerError::MalformedResponse(format!(
+                        "chunked trailers exceed {} bytes",
+                        Self::MAX_HEAD_SIZE
+                    ))
+                };
                 let Some(line_end) = find(b"\r\n", &self.buffer) else {
+                    if self.trailer_bytes + self.buffer.len() > Self::MAX_HEAD_SIZE {
+                        return Err(too_long());
+                    }
                     return Ok(false);
                 };
+                self.trailer_bytes += line_end + 2;
+                if self.trailer_bytes > Self::MAX_HEAD_SIZE {
+                    return Err(too_long());
+                }
                 self.buffer.drain(..line_end + 2);
                 if line_end == 0 {
                     self.state = State::Done;
@@ -569,6 +587,33 @@ impl Drop for CloseOnDrop {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn chunked_trailers_are_bounded() {
+        let head = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n";
+        // One endless trailer line.
+        let mut parser = ResponseParser::new(false);
+        parser.feed(head).unwrap();
+        let line = vec![b'a'; ResponseParser::MAX_HEAD_SIZE + 1];
+        assert!(parser.feed(&line).is_err());
+        // Many short trailer lines.
+        let mut parser = ResponseParser::new(false);
+        parser.feed(head).unwrap();
+        let mut result = Ok(Vec::new());
+        for _ in 0..ResponseParser::MAX_HEAD_SIZE / 8 + 1 {
+            result = parser.feed(b"X-A: b\r\n");
+            if result.is_err() {
+                break;
+            }
+        }
+        assert!(result.is_err());
+        // Ordinary trailers still end the body.
+        let mut parser = ResponseParser::new(false);
+        parser.feed(head).unwrap();
+        let events = parser.feed(b"X-Checksum: 1\r\n\r\n").unwrap();
+        assert!(events.contains(&ParserEvent::End));
+        assert!(parser.is_complete());
+    }
 
     #[test]
     fn serialization_cannot_be_split_by_headers_or_target() {

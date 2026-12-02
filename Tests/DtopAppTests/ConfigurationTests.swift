@@ -261,6 +261,19 @@ struct ThemeLoaderTests {
         #expect(!ThemeLoader.isPlainFileName("../\u{0301}outside"))
     }
 
+    @Test("explicit paths must name a .theme file")
+    func explicitPathsNeedTheExtension() {
+        let loader = ThemeLoader(themesDirectory: "/cfg/themes", platform: .linux)
+        var asked: [String] = []
+        for path in ["/etc/passwd", "../secrets", "C:\\Windows\\win.ini"] {
+            #expect(throws: ConfigurationError.self) {
+                _ = try loader.load(path) { asked.append($0); return nil }
+            }
+        }
+        #expect(asked.isEmpty)
+        #expect((try? loader.load("/elsewhere/custom.theme", readFile: read)) != nil)
+    }
+
     @Test("lists built-ins followed by custom theme files")
     func available() {
         let loader = ThemeLoader(themesDirectory: "/cfg/themes", platform: .linux)

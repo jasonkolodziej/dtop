@@ -28,6 +28,11 @@ public struct ThemeLoader: Sendable {
     public func load(_ nameOrPath: String, readFile: (String) -> String?) throws -> Theme {
         if let builtIn = Theme.named(nameOrPath) { return builtIn }
         let looksLikePath = nameOrPath.contains("/") || nameOrPath.contains("\\") || nameOrPath.hasSuffix(".theme")
+        // An explicit path is read only when it names a `.theme` file, so `--theme` cannot be
+        // pointed at an arbitrary file (and have parse errors quote it).
+        if looksLikePath && !nameOrPath.hasSuffix(".theme") {
+            throw ConfigurationError("'\(nameOrPath)' is not a theme file — theme files end in .theme")
+        }
         var candidates: [String] = []
         if looksLikePath { candidates.append(nameOrPath) }
         // Only a bare file name is looked up in the themes directory, so a name such as
