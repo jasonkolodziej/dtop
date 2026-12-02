@@ -43,6 +43,13 @@ impl ThemeLoader {
         let looks_like_path = name_or_path.contains('/')
             || name_or_path.contains('\\')
             || name_or_path.ends_with(".theme");
+        // An explicit path is read only when it names a `.theme` file, so `--theme` cannot be
+        // pointed at an arbitrary file (and have parse errors quote it).
+        if looks_like_path && !name_or_path.ends_with(".theme") {
+            return Err(ConfigurationError(format!(
+                "'{name_or_path}' is not a theme file — theme files end in .theme"
+            )));
+        }
         let mut candidates = Vec::new();
         if looks_like_path {
             candidates.push(name_or_path.to_string());
@@ -271,6 +278,28 @@ pub fn setting_value(text: &str, key: &str, value: &str) -> String {
 #[cfg(test)]
 mod tests {
     use dtop_core::platform::Platform;
+
+    #[test]
+    fn explicit_paths_must_name_a_theme_file() {
+        let loader = ThemeLoader {
+            themes_directory: Some("/cfg/themes".into()),
+            platform: Platform::Linux,
+        };
+        let asked = RefCell::new(Vec::<String>::new());
+        let read = |p: &str| {
+            asked.borrow_mut().push(p.to_string());
+            None
+        };
+        for path in ["/etc/passwd", "../secrets", "C:\\Windows\\win.ini"] {
+            assert!(loader.load(path, &read).is_err(), "{path}");
+        }
+        assert!(asked.borrow().is_empty(), "{:?}", asked.borrow());
+        let _ = loader.load("/elsewhere/custom.theme", &read);
+        assert_eq!(
+            asked.borrow().first().map(String::as_str),
+            Some("/elsewhere/custom.theme")
+        );
+    }
 
     #[test]
     fn theme_names_do_not_escape_the_themes_directory() {
