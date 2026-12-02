@@ -465,6 +465,18 @@ mod tests {
         );
         let sizes = Constraint::solve(&[Fixed(i32::MAX), Fixed(i32::MAX), Fill(1)], i32::MAX, 0);
         assert_eq!(sizes, vec![i32::MAX, 0, 0]);
+        // Fills alone, with space left and huge weights: `remaining * weight` and the weight
+        // total exceed i32, which overflowed before.
+        assert_eq!(
+            Constraint::solve(&[Fill(i32::MAX), Fill(i32::MAX)], 1000, 0),
+            vec![500, 500]
+        );
+        // The light fill's exact share is under one column; the rounding remainder goes to
+        // the first fill.
+        assert_eq!(
+            Constraint::solve(&[Fill(i32::MAX), Fill(1)], i32::MAX, 0),
+            vec![i32::MAX, 0]
+        );
     }
 
     #[test]
