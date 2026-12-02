@@ -2123,6 +2123,70 @@ mod tests {
         format!("drm-driver: amdgpu\ndrm-client-id: {client}\ndrm-pdev: 0000:03:00.0\ndrm-engine-gfx: {ns} ns\n")
     }
 
+    /// Recorded from a Radeon 890M iGPU host running a ROCm learner under rootless Docker:
+    /// KFD gpu_id 1689 at location_id 50944 (0000:c7:00.0), 16 CUs, `stats_1689` holding only
+    /// `evicted_ms` (no cu_occupancy), gpu_busy_percent 97, and the learner holding
+    /// /dev/dri/renderD128 with no other DRM client.
+    #[test]
+    fn rocm_learner_on_an_igpu_under_rootless_docker() {
+        let id = "feeefc49ac1c4157e7d38c65caca3e47062cad145343152d25031eddba84a086";
+        let card = "/sys/class/drm/card0/device";
+        let kfd = "/sys/class/kfd/kfd";
+        let fdinfo = |ns: u64| {
+            format!("drm-driver: amdgpu\ndrm-client-id: 1\ndrm-pdev: 0000:c7:00.0\ndrm-engine-gfx: {ns} ns\n")
+        };
+        let mut files: BTreeMap<String, String> = BTreeMap::new();
+        files.insert(format!("{card}/vendor"), "0x1002\n".into());
+        files.insert(
+            format!("{card}/uevent"),
+            "PCI_SLOT_NAME=0000:c7:00.0\n".into(),
+        );
+        files.insert(format!("{card}/gpu_busy_percent"), "97\n".into());
+        files.insert(format!("{kfd}/topology/nodes/0/gpu_id"), "0\n".into());
+        files.insert(
+            format!("{kfd}/topology/nodes/0/properties"),
+            "simd_count 0\nsimd_per_cu 0\nlocation_id 0\ndomain 0\n".into(),
+        );
+        files.insert(format!("{kfd}/topology/nodes/1/gpu_id"), "1689\n".into());
+        files.insert(
+            format!("{kfd}/topology/nodes/1/properties"),
+            "simd_count 32\nsimd_per_cu 2\nlocation_id 50944\ndomain 0\n".into(),
+        );
+        files.insert(format!("{kfd}/proc/291353/vram_1689"), "150994944\n".into());
+        files.insert(
+            format!("{kfd}/proc/291353/stats_1689/evicted_ms"),
+            "0\n".into(),
+        );
+        files.insert(
+            "/proc/291353/cgroup".into(),
+            format!("0::/user.slice/user-1000.slice/user@1000.service/user.slice/docker-{id}.scope/container\n"),
+        );
+        files.insert("/proc/291353/fdinfo/7".into(), fdinfo(0));
+        let links: BTreeMap<String, String> = [
+            ("/proc/291353/fd/3".to_string(), "/dev/kfd".to_string()),
+            (
+                "/proc/291353/fd/7".to_string(),
+                "/dev/dri/renderD128".to_string(),
+            ),
+        ]
+        .into();
+        let sample = two_polls(
+            files,
+            links,
+            &[("/proc/291353/fdinfo/7", fdinfo(2_000_000))],
+            &[],
+        );
+        assert!(sample.process_attribution_complete);
+        assert_eq!(sample.processes.len(), 1, "{:?}", sample.processes);
+        let (utilization, memory) = sample.usage_by_container()[id];
+        assert!(
+            (utilization.unwrap() - 97.0).abs() < 1e-9,
+            "{:?}",
+            sample.processes
+        );
+        assert_eq!(memory, 150_994_944);
+    }
+
     /// A ROCm process with two DRM clients is still one process: it gets the remainder once.
     #[test]
     fn a_rocm_process_with_several_drm_clients_counts_once() {
