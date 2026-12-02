@@ -33,10 +33,8 @@ rendering.
 
 - **Real-time monitoring**: braille CPU, memory and network graphs for the whole host, plus CPU,
   memory, network and block I/O rates per container. The numbers use the same formulas as
-  `docker stats`, covering cgroup v1, cgroup v2 and Windows containers. Like `docker stats`,
-  a container's CPU% is per core (two busy cores = 200%), while the header's cpu panel is
-  normalized to the whole machine. The detail pane shows both, for example
-  `191.0% · 1.91 of 24 cores · 8.0% of host`.
+  `docker stats`, covering cgroup v1, cgroup v2 and Windows containers. A container's CPU% is
+  per core, like `docker stats`; see [Reading the CPU numbers](#reading-the-cpu-numbers).
 - **Compose-first views**: containers are grouped into projects and services from their Compose
   labels. You can fold projects and see a roll-up status (running, partial, degraded, stopped).
 - **GPU monitoring**: a host GPU utilization graph with memory use, plus per-container GPU%
@@ -121,7 +119,7 @@ Every archive has a `.sha256` file and, when the signing secrets are set, a `.as
 at run time, so TLS endpoints need `libssl3` (or 1.1) installed.
 
 ```bash
-DTOP_VERSION=1.0.1
+DTOP_VERSION=1.0.3
 wget https://github.com/jasonkolodziej/dtop/releases/download/v${DTOP_VERSION}/dtop-rust-${DTOP_VERSION}-linux-x86_64.tar.gz{,.sha256}
 sha256sum -c dtop-rust-${DTOP_VERSION}-linux-x86_64.tar.gz.sha256 && tar xzf dtop-rust-${DTOP_VERSION}-linux-x86_64.tar.gz
 # optional
@@ -231,6 +229,29 @@ dtop --host local=unix:///var/run/docker.sock --host prod=tcp://prod.example.com
   (below).
 
 ![Two hosts: live logs streamed from a TLS daemon](docs/screenshots/hosts-logs.png)
+
+## Reading the CPU numbers
+
+dtop shows CPU on two scales. For a container keeping about two of 24 cores busy:
+
+| Where | 100% means | Maximum on 24 cores | Example |
+|---|---|---|---|
+| `CPU%` column, `--once`, `--sort cpu` | one core fully busy | 2400% | `190.1` |
+| Header `cpu` panel (`8.1% of 24 cpu`) | every core fully busy | 100% | `7.9%` |
+
+The detail pane's `cpu` line gives the container's figure all three ways, for example
+`190.1% · 1.90 of 24 cores · 7.9% of host`. That reads as:
+
+- **190.1%**: per core, so 100% is one core and the most is cores × 100%. A single-threaded
+  process that is pegged reads about 100%, whatever the machine's size. This matches
+  `docker stats` and `top`.
+- **1.90 of 24 cores**: the same figure divided by 100. That is how many cores' worth of time the
+  container used.
+- **7.9% of host**: the cores divided by the CPUs Docker reports (1.90 ÷ 24). That is the
+  container's share of the whole machine, on the same 0-100% scale as the header.
+
+The detail pane's cpu sparkline is scaled to the whole machine, so a steady 2 of 24 cores draws
+as a low line, not a full bar.
 
 ## Keys
 
